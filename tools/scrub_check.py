@@ -46,6 +46,14 @@ SKIP_FILES = {os.path.join('tools', 'scrub_check.py')}
 EXEMPT = {
     # The copyright holder's own name belongs in the licence notice by design.
     ('LICENSE', 'real person name'),
+    # The secret-refusal tests must contain credential-SHAPED fixtures to prove the desk
+    # refuses them. These are synthetic strings that authenticate nothing. Narrow by file AND
+    # rule, so a genuine leak of any other class in this same file still fails the gate.
+    (os.path.join('test', 'test_desk.py'), 'api key or token literal'),
+    (os.path.join('test', 'test_desk.py'), 'private key block'),
+    (os.path.join('test', 'test_desk.py'), 'assigned secret literal'),
+    # The non-inertness harness quotes those same fixtures when breaking the guard.
+    (os.path.join('test', 'test_non_inert.py'), 'assigned secret literal'),
 }
 
 

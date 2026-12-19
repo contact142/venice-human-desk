@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""otp-fetch: bounded 2FA code reader.
+
+    otp-fetch --service github [--max-age-min 10] [--json]
+
+The executor agent calls this after clicking "Log in". It returns THE CODE AND THE SERVICE AND
+NOTHING ELSE.
+
+WHAT THIS DOES NOT DO, BY CONSTRUCTION:
+  - Never returns message bodies, senders, threads, or any non-OTP text. Only the digits and
+    which service they came from.
+  - Only considers a message matching an OTP shape AND an OTP keyword. A message lacking both
+    is never loaded into the result at all.
+  - Never returns anything older than --max-age-min (default 10), so a stale code cannot be
+    replayed as a fresh one.
+  - Never types, submits, clicks or logs in. It reads and reports. Entering the code is a
+    separate step the executor takes in the browser.
+
+Every call appends to the audit log: timestamp, service, source, code LENGTH (never the code),
+and whether one was found. A code read silently must still leave a trace.
+
+Machines are read from the desk's registry; only entries with "reads_messages": true are
+probed. Configure which account's messages those are and tell the people whose machines are
+listed -- see docs/SECURITY.md.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONFIG_DIR = os.environ.get('VENICE_DESK_CONFIG_DIR', '/etc/venice-desk')
+MACHINES_PATH = os.path.join(CONFIG_DIR, 'machines.json')
+ENV_PATH = os.path.join(CONFIG_DIR, 'desk.env')
+DEFAULT_AUDIT = '/var/log/venice-desk/otp_reads.log'
+
+# Only these shapes count as an OTP-bearing message.
+# NOTE: bare "code" is included deliberately. A very common real OTP shape is just
+# "Code 884417 expires in 10 min" with no other keyword, and omitting it silently MISSES real
+# codes -- a false negative on the exact thing this tool exists for. The digit-shape
+# requirement plus the OURS exclusion still carry the filtering weight.
+KW = re.compile(r'(verification|security|one.?time|otp|2fa|two.factor|login|passcode|'
+                r'auth(?:entication)?|confirm|sign.?in|\bcode\b)', re.I)
+CODE = re.compile(r'\b(\d{4,8})\b')
+# Our own notifications contain digits and would otherwise dominate the matches.
+OURS = re.compile(r'remote assist|hands-desk|venice desk|venice via', re.I)
+
+SERVICES = [
+    ('github', re.compile(r'github', re.I)),
+    ('google', re.compile(r'google', re.I)),
+    ('apple', re.compile(r'apple', re.I)),
+    ('microsoft', re.compile(r'microsoft|outlook', re.I)),
+    ('stripe', re.compile(r'stripe', re.I)),
+    ('facebook', re.compile(r'facebook|meta', re.I)),
+    ('amazon', re.compile(r'amazon', re.I)),
+    ('slack', re.compile(r'slack', re.I)),
+]
+
+# Reads the local message store read-only. Returns text plus timestamp, nothing else.
+SMS_PROBE = r'''python3 - <<'PY'
+import sqlite3, os, json
+p = os.path.expanduser("~/Library/Messages/chat.db")
+try:
+    c = sqlite3.connect("file:%s?mode=ro" % p, uri=True)
+except Exception:
+    print(json.dumps({"error": "db_open_failed"})); raise SystemExit(0)
+EPOCH = 978307200  # Apple epoch offset
+rows = c.execute("""
+  select m.text, datetime(m.date/1000000000+?, 'unixepoch')
+  from message m
+  where m.is_from_me=0 and m.text is not null
+    and datetime(m.date/1000000000+?, 'unixepoch') > datetime('now', ?)
+  order by m.date desc limit 400""",
+  (EPOCH, EPOCH, "-__AGE__ minutes")).fetchall()
+print(json.dumps([{"t": t, "when": w} for t, w in rows]))
+PY'''
+
+
+def conf():
+    values = {}
+    try:
+        with open(ENV_PATH) as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                values[key.strip()] = value.strip().strip('\'"')
+    except OSError:
+        pass
+    return values
+
+
+def message_hosts():
+    """Machines whose message store may be read. Opt-in per machine, never implicit."""
+    try:
+        with open(MACHINES_PATH) as handle:
+            machines = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [name for name, entry in machines.items()
+            if isinstance(entry, dict) and entry.get('reads_messages') is True]
+
+
+def sh(argv, timeout=240):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, (proc.stdout or '').strip(), (proc.stderr or '').strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 124, '', type(exc).__name__
+
+
+def remote(host, command, timeout=240):
+    """Run a probe on a registry machine.
+
+    An unresolvable host and 'no messages' are NOT the same thing: the caller treats empty
+    output as 'no code', so a name/route error would silently report NO CODE while a real code
+    exists -- a false negative on the one thing this tool is for. The error is surfaced instead.
+    """
+    rc, out, err = sh(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, command],
+                      timeout)
+    if rc != 0 and ('resolve hostname' in err or 'Name or service' in err):
+        print('otp-fetch: cannot reach %s (%s) -- this is NOT "no code"' % (host, err[:80]),
+              file=sys.stderr)
+        return rc, '', err
+    return rc, out, err
+
+
+def classify(text):
+    for name, pattern in SERVICES:
+        if pattern.search(text):
+            return name
+    return 'unknown'
+
+
+def extract(text, service_filter):
+    """Return (service, code) or None. Never returns the body."""
+    if OURS.search(text):
+        return None
+    if not (KW.search(text) and CODE.search(text)):
+        return None
+    service = classify(text)
+    if service_filter and service != service_filter.lower():
+        return None
+    six = re.search(r'\b(\d{6})\b', text)       # the common OTP length
+    return service, (six or CODE.search(text)).group(1)
+
+
+def audit(service, source, code_len, found):
+    """Record every read. Writes the code's LENGTH, never the code.
+
+    A read that leaves no record is worse than no read at all, so a failure here is reported
+    rather than swallowed.
+    """
+    path = conf().get('OTP_AUDIT_LOG', DEFAULT_AUDIT)
+    line = '%s\tservice=%s\tsource=%s\tcode_len=%s\tfound=%s\n' % (
+        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), service, source, code_len, found)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'a') as handle:
+            handle.write(line)
+        return True
+    except OSError as exc:
+        print('otp-fetch: AUDIT WRITE FAILED (%s) -- a read happened with no record'
+              % type(exc).__name__, file=sys.stderr)
+        return False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog='otp-fetch', description='Fetch a fresh 2FA code (code only, never bodies).')
+    parser.add_argument('--service', help='github|google|stripe|... (recommended)')
+    parser.add_argument('--max-age-min', type=int, default=10, help='freshness window, default 10')
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+
+    if args.max_age_min < 1 or args.max_age_min > 60:
+        parser.error('--max-age-min must be between 1 and 60: a wide window lets a stale code '
+                     'be replayed as a fresh one')
+
+    hosts = message_hosts()
+    if not hosts:
+        print('otp-fetch: no machine in the registry has "reads_messages": true', file=sys.stderr)
+        return 2
+
+    results = []
+    probe = SMS_PROBE.replace('__AGE__', str(args.max_age_min))
+    for host in hosts:
+        _, out, _ = remote(host, probe)
+        if not out:
+            continue
+        try:
+            rows = json.loads(out.splitlines()[-1])
+        except (ValueError, IndexError):
+            continue
+        if isinstance(rows, dict):          # {"error": ...}
+            continue
+        for row in rows:
+            got = extract(row.get('t') or '', args.service)
+            if got:
+                results.append({'service': got[0], 'code': got[1],
+                                'when': row.get('when'), 'via': 'sms', 'host': host})
+        if results:
+            break  # this machine answered; no need to read the others
+
+    unique, seen = [], set()
+    for item in results:
+        key = (item['service'], item['code'])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+
+    if not unique:
+        audit(args.service or 'any', 'sms', 0, 'no')
+        payload = {'found': False, 'reason': 'no OTP in last %d min' % args.max_age_min}
+        print(json.dumps(payload) if args.json
+              else 'NO CODE: nothing matching in the last %d min' % args.max_age_min)
+        return 1
+
+    top = unique[0]
+    audit(top['service'], 'sms:' + top['host'], len(top['code']), 'yes')
+    if args.json:
+        print(json.dumps({'found': True, **top}))
+    else:
+        print('%s code: %s  (via %s on %s, %s)'
+              % (top['service'], top['code'], top['via'], top['host'], top['when']))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -4,7 +4,8 @@
     "host": null,
     "user": null,
     "kind": "linux server",
-    "has_screen": false
+    "has_screen": false,
+    "reads_messages": false
   },
   "workstation": {
     "label": "Linux workstation",
@@ -12,6 +13,7 @@
     "user": "someone",
     "kind": "linux desktop",
     "has_screen": false,
+    "reads_messages": false,
     "note": "reachable for status, but its screen cannot be read by this tool"
   },
   "laptop": {
@@ -19,7 +21,9 @@
     "host": "10.0.0.12",
     "user": "owner",
     "kind": "mac",
-    "has_screen": true
+    "has_screen": true,
+    "reads_messages": true,
+    "note": "reads_messages true means otp-fetch may read THIS machine's message store for 2FA codes. Set it only for a machine you own, signed in to the account whose codes you expect."
   },
   "second-laptop": {
     "label": "Second laptop",
@@ -27,6 +31,7 @@
     "user": "someone-else",
     "kind": "mac",
     "has_screen": true,
-    "note": "belongs to another person; a link shows THEIR login, and they type their own password"
+    "reads_messages": false,
+    "note": "belongs to another person: a link shows THEIR login and they type their own password, and reads_messages stays false because their messages are not yours to read"
   }
 }

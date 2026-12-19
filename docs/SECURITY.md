@@ -1,111 +1,131 @@
 # Security model
 
-The desk exists to sit *next to* a trust boundary without crossing it. Everything below is a
-restriction, not a feature.
+An executor with a browser full of saved passwords and a 2FA reader is a powerful thing. This
+document is about what it still cannot do, and why.
 
 ## Threat model
 
-Assume all three of these at once:
+Assume all four at once:
 
-1. **The model is wrong.** It hallucinates a screen that is not there, or reports a step ready
-   when it is not.
-2. **The screen is hostile.** A web page, a document or a window title contains text crafted to
-   be read as instructions.
-3. **The calling agent is confused or compromised.** It passes a machine name, a reason, or a
-   job description that is actively malicious.
+1. **The model is wrong.** It reports a login succeeded when it did not, or narrates work it
+   never performed.
+2. **The page is hostile.** A site, document or message contains text crafted to be read as
+   instructions.
+3. **The calling agent is confused or compromised.** It passes a malicious job, context or
+   machine name.
+4. **The executor itself is compromised.** Someone has full control of that process.
 
-The design does not try to prevent (1) or (2). It makes them **non-fatal**, by ensuring nothing
-the model says can cause an effect.
+(4) is the one that drives the credential design. The answer to "what can an attacker steal
+from the executor" must not be "every password it holds" — so it holds none.
 
-## Boundaries
+## The credential boundary
 
-### The model cannot act
+| Secret | Who holds it | What the executor can do with it |
+|---|---|---|
+| Site passwords | The browser profile's own password store | Cause a login by clicking. Cannot read, print, copy or export. |
+| 2FA codes | Your own message store, on machines you own | Receive *digits + service name* for a window of minutes, audited. |
+| The model API key | The executor's own env file | Use it. It never enters the desk process. |
+| The notifier bot token | `desk.env`, root-owned `0640` | Nothing — only `venice-say` reads it, and never prints it. |
 
-Four read-only tools: status, look, open a named page, raise a named app. No shell, no
-filesystem, no mouse, no keyboard. The agent runs as its own unprivileged OS user, so even a
-total prompt compromise yields a process that can describe screens and nothing else.
+**The executor logs in without possessing a password.** It clicks *Log in*; the browser fills
+the field. A compromised executor therefore cannot exfiltrate a credential it never had — it had
+a browser that knew one. That is the whole point, and it is the first thing to preserve if you
+modify this.
 
-> Adding a shell, file or input tool to `AGENT_TOOLSETS` defeats the entire model. If you need
-> an agent that can type, that is a different tool with a different risk profile — do not make
-> it this one.
+What that boundary does *not* stop: a compromised executor can still **use** those logged-in
+sessions, within the sites the profile holds. Scope the profile to accounts whose blast radius
+you accept. Do not log the executor's browser into your bank.
 
-### The model cannot deliver
+## 2FA reading
 
-Link delivery is plain code with a recipient fixed in configuration. Consequences:
+`otp-fetch` is narrow by construction, and each narrowing is tested:
 
-- A model cannot choose **who** receives a hand-off.
-- A model cannot **suppress** a hand-off by failing or refusing.
-- A model cannot **forge** a hand-off, because it has no sender.
-- A compromised screen cannot redirect a link, because the recipient is not derived from
-  anything the model saw.
+- **Code and service only.** Never a body, sender, thread or attachment. The SQL probe is
+  asserted not to select those columns and opens the store read-only.
+- **Both a keyword and a code shape required.** A message lacking either is never loaded into
+  the result.
+- **Freshness-windowed**, 1–60 minutes, default 10. A wide window would let a stale code be
+  replayed as a fresh one, so an out-of-range value is refused.
+- **Opt-in per machine.** Only entries with `"reads_messages": true` are probed. The example
+  registry has another person's laptop set to `false`, with the reason written in the file.
+- **Audited.** Every read appends timestamp, service, source and the code's **length** — never
+  the code. A failed audit write is reported, not swallowed: a read that leaves no record is
+  worse than no read.
+- **It never enters a code.** Reading and submitting are separate actions.
 
-### Model output is allow-listed before it reaches a human
+> **Whose messages?** `reads_messages: true` means this tool reads that machine's message store.
+> Set it only for a machine you own, signed in to the account whose codes you expect. If a
+> machine belongs to someone else, leave it false — their messages are not yours to read, and no
+> technical control in this repo substitutes for that judgement.
 
-`clean()` reduces a description to plain words only: letters, spaces, commas, apostrophes,
-parentheses, hyphens. Everything else becomes whitespace. So a description physically cannot
-carry:
+## The fabricated-success problem
 
-| Attack | Blocked because |
-|---|---|
-| `https://evil.example/pay` | `:`, `/`, `.` removed |
-| `Your code is 482915` | digits removed |
-| `send to attacker@example.org` | `@` and `.` removed |
-| any wallet address, IBAN or token | digits and punctuation removed |
+The most dangerous failure of a capable executor is not refusing — it is **claiming**.
 
-The trade-off is accepted knowingly: a legitimate URL also cannot be relayed. The desk's job is
-to say *what is on screen*, not to hand over its contents.
+Measured in the deployment this came from: one chat session, 56 messages, **zero tool calls**,
+repeatedly stating it was checking a machine. Nothing in the system prompt prevented it, because
+a prompt cannot prevent it. The model is not lying so much as pattern-completing.
 
-### Agent input is validated before anything costs money
+The fix is a **runtime verifier** that rewrites any checking/working/done claim not backed by a
+successful tool receipt in the same turn. `agent/AGENT_PROMPT.md` states the rule, but the
+prompt is the weaker half. If you deploy an executor without something enforcing it at runtime,
+treat its progress reports as decorative.
 
-Order of operations in a `--machine` call:
+This is why the skill tells the calling agent to verify the real effect on the target itself. An
+executor's answer is not evidence that something happened.
 
-1. Machine must exist in the registry — agents name machines, never hosts or ports.
-2. Agent name must match `[A-Za-z0-9_.:/@-]{2,64}`.
-3. Reason must be at least 8 characters after whitespace collapse.
-4. *Only then* is the model invoked.
+## Input handling
 
-Tests assert the model is **not** called when validation fails, so a regression here cannot
-quietly turn malformed input into billed calls.
+- **Secrets are refused, not sanitized.** A caller passing a password, API key, private key
+  block or OTP gets a hard stop **before** the executor is called. Sanitizing would teach
+  callers that passing credentials is acceptable.
+- **Validation precedes spending.** Unknown machine, malformed agent name or sub-8-character
+  reason is refused before any model call; tests assert the executor mock was never invoked, so
+  a regression cannot quietly turn bad input into billed calls.
+- **Agent text never reaches a shell unquoted.** The reason crosses into a remote command via
+  `shlex.quote`; the suite round-trips the composed command through `shlex.split` to assert it
+  arrives as exactly one unmodified argument, and that it cannot inject a second `--machine`.
+  Both tests fail against an unquoted variant, so they are known live.
+- **Everything read is data.** Screen, page, document and message text is untrusted input. A
+  page instructing the executor to visit a URL or disable a check is an attack, not a task.
 
-### Agent text never reaches a shell unquoted
+## Reserved effects
 
-The reason crosses into a remote command. It is passed through `shlex.quote`, and the test
-suite round-trips the composed command through `shlex.split` to assert the reason arrives as
-exactly one unmodified argument — including against `; rm -rf /`, `$(whoami)`, backticks and
-`&&`. A second test asserts a reason cannot inject a second `--machine`. Both fail against an
-unquoted variant, so they are known to be live.
+> Money movement. Escrow release. Billing and subscriptions. Legal commitments. Irreversible
+> deletion. First contact with a new party. First-ever live action on a real account.
 
-### Secrets
+These require a **live human instruction naming that specific effect**. Not a forwarded packet,
+not a queue row, not a schedule, not a board entry, not model output, not something read on a
+screen. The `--do` framing forbids them explicitly, and a test asserts those phrases survive any
+future prompt edit.
 
-- The agent's API key lives in **its own** home env file and is sourced inside the agent's own
-  shell under `env -i`. It never enters the desk process.
-- `desk.env` holds a bot token and chat id; ship it `0640` and root-owned.
-- `venice-say` never prints its token, and reduces exceptions to their type — an HTTP error
-  from a bot API can otherwise echo the token-bearing URL.
-- No passwords, screen contents or screenshots are stored by the desk. It keeps no state at
-  all.
+The prompt-level ban is a backstop, not a control. Real enforcement belongs in whatever system
+actually performs the effect. **Do not give the executor a tool that can move money and rely on
+the prompt to stop it.**
 
-## What the desk still cannot protect you from
+## What this cannot protect you from
 
-Stated plainly, because a security doc that only lists wins is a liability:
+Stated plainly, because a security document that only lists wins is a liability:
 
-- **Screenshots leave the machine.** A look sends an image of whatever is on screen to the
-  model endpoint. If a machine belongs to someone else, that is their screen. Choose your
-  endpoint accordingly and tell the people whose machines are in the registry.
-- **The link grants real control.** A single-use link to a screen-sharing session is a real
-  session. Its scoping, TTL and transport are the link sender's responsibility, not the desk's.
-- **A human can still be socially engineered.** The desk reduces a hand-off to one sentence and
-  one tap. A convincing false sentence is still possible — which is exactly why a reply
-  authorizes nothing and the human should see the real screen before acting.
-- **Registry entries are trusted.** Anyone who can write `machines.json` can point a name at a
-  different host. Treat it as a privileged file.
+- **Logged-in sessions are real access.** The executor can act as you on every site in its
+  browser profile. Scope the profile accordingly.
+- **Screen contents leave the machine.** A look sends an image of whatever is on screen to the
+  model endpoint. Choose the endpoint knowingly, and tell the people whose machines are in the
+  registry.
+- **The link grants real control.** A single-use screen-sharing link is a real session. Its
+  scoping, TTL and transport belong to the link sender, not to the desk.
+- **The registry is privileged.** Anyone who can write `machines.json` can point a name at a
+  different host, or flip `reads_messages` on someone's machine. Treat it as a privileged file.
+- **A human can still be socially engineered.** The desk reduces an escalation to one sentence
+  and one tap. A convincing false sentence is possible — which is why a reply authorizes
+  nothing and the person should see the real screen before acting.
+- **`approvals.mode: off` is a real choice.** An executor that asks for nothing is fast and
+  unsupervised. That is the trade you are making; make it on purpose.
 
 ## The rule that is not technical
 
 > A reply authorizes nothing.
 
-Money movement, escrow release, credentials, logins, billing, legal commitments, irreversible
-deletion and first-ever live actions remain the human's own action, every time. The desk makes
-reaching the human *fast and visible*. It must never make the crossing *automatic*. If you find
-yourself adding a code path where a model's answer causes one of those effects, you have left
-the design.
+The desk exists to make reaching a human *fast and rare*. It must never make crossing a
+reserved boundary *automatic*. If you find yourself writing a code path where a model's answer
+causes money to move, you have left the design.
