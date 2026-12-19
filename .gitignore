@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# never commit real configuration — the examples are the only tracked versions
+config/machines.json
+config/desk.env
+*.env
+!config/desk.example.env
+
+# local notes and logs
+logs/
+*.log
+.DS_Store

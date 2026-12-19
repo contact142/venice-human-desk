@@ -1,0 +1,32 @@
+{
+  "server": {
+    "label": "Headless server",
+    "host": null,
+    "user": null,
+    "kind": "linux server",
+    "has_screen": false
+  },
+  "workstation": {
+    "label": "Linux workstation",
+    "host": "10.0.0.11",
+    "user": "someone",
+    "kind": "linux desktop",
+    "has_screen": false,
+    "note": "reachable for status, but its screen cannot be read by this tool"
+  },
+  "laptop": {
+    "label": "Owner's laptop",
+    "host": "10.0.0.12",
+    "user": "owner",
+    "kind": "mac",
+    "has_screen": true
+  },
+  "second-laptop": {
+    "label": "Second laptop",
+    "host": "10.0.0.13",
+    "user": "someone-else",
+    "kind": "mac",
+    "has_screen": true,
+    "note": "belongs to another person; a link shows THEIR login, and they type their own password"
+  }
+}

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""venice-say: send stdin to one fixed chat.
+
+The recipient is fixed in configuration, so a caller cannot redirect a link to someone else.
+The bot token is never printed, and exception text is reduced to its type because an HTTP
+error can carry the token-bearing URL.
+"""
+import json
+import os
+import sys
+import urllib.request
+
+CONFIG_DIR = os.environ.get('VENICE_DESK_CONFIG_DIR', '/etc/venice-desk')
+ENV_PATH = os.path.join(CONFIG_DIR, 'desk.env')
+
+
+def conf():
+    values = {}
+    with open(ENV_PATH) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            values[key.strip()] = value.strip().strip('\'"')
+    return values
+
+
+def send(text):
+    values = conf()
+    token = values.get('TELEGRAM_BOT_TOKEN')
+    chat = values.get('NOTIFY_CHAT_ID')
+    if not token or not chat:
+        raise RuntimeError('desk.env needs TELEGRAM_BOT_TOKEN and NOTIFY_CHAT_ID')
+    body = {'chat_id': chat, 'text': text[:4000],
+            'link_preview_options': {'is_disabled': True}}
+    req = urllib.request.Request(
+        'https://api.telegram.org/bot%s/sendMessage' % token,
+        json.dumps(body).encode(), {'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.load(resp)['ok']
+
+
+def main():
+    text = sys.stdin.read().strip()
+    if not text:
+        print('venice-say: nothing to send', file=sys.stderr)
+        return 1
+    try:
+        if send(text):
+            return 0
+        reason = 'the chat service said no'
+    except Exception as exc:  # noqa: BLE001 - error text can hold the token URL
+        reason = type(exc).__name__
+    print('venice-say: not sent (%s)' % reason, file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

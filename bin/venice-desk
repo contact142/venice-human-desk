@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""venice-desk: the front door for any agent that needs a human to do something hands-on.
+
+    venice-desk --ask  "question about a machine"
+    venice-desk --task "one bounded job" --by AGENT
+    venice-desk --machine M --by AGENT --reason "what the human must do" [--dry-run]
+
+A screen-reading agent (an unprivileged user with four read-only tools) prepares and reads
+the screen. Sending the human the link is done HERE, by plain code, so a model failure or a
+hostile web page cannot block it, forge it, or choose who receives it.
+
+Configuration: /etc/venice-desk/desk.env and /etc/venice-desk/machines.json
+(override with VENICE_DESK_CONFIG_DIR).
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+CONFIG_DIR = os.environ.get('VENICE_DESK_CONFIG_DIR', '/etc/venice-desk')
+MACHINES_PATH = os.path.join(CONFIG_DIR, 'machines.json')
+ENV_PATH = os.path.join(CONFIG_DIR, 'desk.env')
+
+AGENT_NAME = re.compile(r'[A-Za-z0-9_.:/@-]{2,64}')
+MACHINE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{1,31}')
+
+ASK_TIMEOUT = 420
+TASK_TIMEOUT = 600
+TASK_MAX_TURNS = '30'
+
+
+def load_env():
+    """Read desk.env into a dict. Values are never printed."""
+    conf = {}
+    try:
+        with open(ENV_PATH) as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                conf[key.strip()] = value.strip().strip('\'"')
+    except OSError as exc:
+        die('cannot read %s (%s)' % (ENV_PATH, type(exc).__name__))
+    return conf
+
+
+def load_machines():
+    """Machine registry: name -> {label, host, user, kind}.
+
+    Agents name a machine; they never name a host or a port. A name that is not in this file
+    is refused before anything runs.
+    """
+    try:
+        with open(MACHINES_PATH) as handle:
+            machines = json.load(handle)
+    except (OSError, ValueError) as exc:
+        die('cannot read %s (%s)' % (MACHINES_PATH, type(exc).__name__))
+    if not isinstance(machines, dict) or not machines:
+        die('%s must be a non-empty object' % MACHINES_PATH)
+    for name in machines:
+        if not MACHINE_NAME.fullmatch(name):
+            die('machine name %r is not a plain lowercase name' % name)
+    return machines
+
+
+def die(message):
+    print('venice-desk: ' + message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def run(argv, timeout, data=None):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                              input=data, stdin=None if data is not None else subprocess.DEVNULL)
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 124, '', type(exc).__name__
+
+
+def clean(text, limit):
+    """Model output reaches a human's phone. Allow-list only: plain words, so no link,
+    address, token or code can form inside a description."""
+    return ' '.join(re.sub(r"[^A-Za-z ,'()-]", ' ', str(text or '')).split())[:limit]
+
+
+def say(conf, message):
+    """Tell the human directly. Used only where no link message will reach them."""
+    notifier = conf.get('VENICE_SAY', '/usr/local/bin/venice-say')
+    rc, _, _ = run([notifier], 30, data=message)
+    return rc == 0
+
+
+def ask_agent(conf, prompt, task=False):
+    """One run, one answer. A task gets more turns and time, not more tools. Nothing retries."""
+    hermes = conf.get('AGENT_HERMES_BIN')
+    home = conf.get('AGENT_HOME')
+    user = conf.get('AGENT_USER')
+    toolsets = conf.get('AGENT_TOOLSETS', 'fleet_hands')
+    if not (hermes and home and user):
+        die('desk.env needs AGENT_HERMES_BIN, AGENT_HOME and AGENT_USER')
+
+    cmd = (['chat', '-q', prompt, '-t', toolsets, '--max-turns', TASK_MAX_TURNS,
+            '--source', 'tool', '-Q'] if task else ['-t', toolsets, '-z', prompt])
+
+    # The agent runs as its own unprivileged user with a clean environment. Its env file is
+    # sourced inside that shell so the key never passes through this process.
+    argv = ['runuser', '-u', user, '--', 'env', '-i', 'HOME=' + home,
+            'PATH=/usr/local/bin:/usr/bin:/bin', 'sh', '-c',
+            'cd %s && set -a && . ./.hermes/.env && exec "$@"' % shlex.quote(home),
+            'sh', hermes] + cmd
+
+    rc, out, err = run(argv, TASK_TIMEOUT if task else ASK_TIMEOUT)
+    if rc or not out:
+        print('venice-desk: the agent did not answer: ' + err[-200:], file=sys.stderr)
+        return 'The agent did not answer'
+    return out[-3500:] if task else ' '.join(out.split())[:400]
+
+
+def send_link(conf, machines, machine, by, reason):
+    """Deliver one link to the human. Returns (rc, text for the calling agent).
+
+    Primary sender first; if that host is unreachable, the fallback sender is asked instead
+    and the human is told plainly that no link could be made.
+    """
+    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+    args = ' '.join(['--machine', shlex.quote(machine), '--by', shlex.quote(by),
+                     '--reason', shlex.quote(reason)])
+
+    primary_host = conf.get('LINK_SENDER_HOST')
+    primary_cmd = conf.get('LINK_SENDER_CMD')
+    if primary_host and primary_cmd:
+        rc, out, err = run(ssh + [primary_host, primary_cmd + ' ' + args], 150)
+        if rc == 0:
+            return 0, out
+        if rc not in (255, 124):
+            # The sender ran and failed on its own terms; it has already told the human
+            # without a link. Do not send a second message.
+            return rc, err[-300:]
+
+    fallback_host = conf.get('FALLBACK_SENDER_HOST')
+    fallback_cmd = conf.get('FALLBACK_SENDER_CMD')
+    if not (fallback_host and fallback_cmd):
+        say(conf, '%s needs you on %s: %s (no link could be made)' % (by, machine, reason))
+        return 1, 'primary link sender unreachable and no fallback configured'
+
+    rc, out, err = run(ssh + [fallback_host, '%s --machine %s --actor %s --reason %s'
+                              % (fallback_cmd, machine, shlex.quote(by), shlex.quote(reason))], 90)
+    say(conf, '%s needs you on %s: %s (primary sender unreachable, so no phone link from '
+              'here; check the fallback surface)' % (by, machine, reason))
+    return rc, ('Primary sender unreachable; used the fallback. ' + (out or err))[-400:]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='venice-desk')
+    parser.add_argument('--machine')
+    parser.add_argument('--by')
+    parser.add_argument('--reason')
+    parser.add_argument('--ask')
+    parser.add_argument('--task')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+
+    conf = load_env()
+
+    if args.ask:
+        print(ask_agent(conf, args.ask[:1000]))
+        return 0
+
+    if args.task:
+        if not AGENT_NAME.fullmatch(args.by or ''):
+            parser.error('--task needs --by (plain agent name)')
+        answer = ask_agent(conf, 'Agent %s asks you to do this one job. Do only it, answer '
+                                 'once, then stop.\n%s' % (args.by, args.task[:4000]), task=True)
+        print(answer)
+        return 1 if answer == 'The agent did not answer' else 0
+
+    machines = load_machines()
+    reason = ' '.join((args.reason or '').split())[:200]
+    if (args.machine not in machines or len(reason) < 8
+            or not AGENT_NAME.fullmatch(args.by or '')):
+        parser.error('need --machine (one of: %s), --by (plain agent name) and --reason '
+                     '(one real sentence)' % ', '.join(sorted(machines)))
+
+    entry = machines[args.machine]
+    print('Screen check: ' + clean(ask_agent(
+        conf, 'Agent %s says a human must act on %s. Step: %s\nPrepare and check that screen.'
+              % (args.by, args.machine, reason)), 400))
+
+    if args.dry_run:
+        print('dry run: nothing sent to the human')
+        return 0
+
+    if not entry.get('has_screen', True):
+        told = say(conf, '%s needs you on %s: %s (no screen there, so no link)'
+                   % (args.by, args.machine, reason))
+        print('venice-desk: %s has no screen; the human %s'
+              % (args.machine, 'was told without a link' if told else 'was NOT told'),
+              file=sys.stderr)
+        return 0 if told else 1
+
+    rc, text = send_link(conf, machines, args.machine, args.by, reason)
+    print(text)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())
