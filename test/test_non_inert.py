@@ -63,9 +63,18 @@ ARMS = [
      "    if not CODE.search(text):",
      'OtpExtraction.test_ignores_message_without_an_otp_shape'),
 
+    ('audit failure swallowed silently', 'bin/otp-fetch',
+     '''        print("otp-fetch: AUDIT WRITE FAILED (%s: %s); this read is unrecorded"
+              % (type(e).__name__, str(e)[:120]), file=sys.stderr)
+        return False''',
+     '        return True  # broken: silent',
+     'OtpExtraction.test_audit_failure_is_loud_not_silent'),
+    ('audit omits the reading uid', 'bin/otp-fetch',
+     "found, os.getuid())", "found, 0)",
+     'OtpExtraction.test_audit_records_the_reading_uid'),
     ('audit writes the code itself', 'bin/otp-fetch',
-     "        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), service, source, code_len, found)",
-     "        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), service, source, '123456', found)",
+     "service, source, code_len,\n        found, os.getuid())",
+     "service, source, '123456',\n        found, os.getuid())",
      'OtpExtraction.test_audit_records_length_never_the_code'),
 ]
 

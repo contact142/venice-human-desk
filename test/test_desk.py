@@ -361,10 +361,46 @@ class OtpExtraction(unittest.TestCase):
         with self.assertRaises(SystemExit):
             otp.main(['--max-age-min', '600'])
 
+    def test_audit_failure_is_loud_not_silent(self):
+        """An audit that cannot be written must report it. Writing to a path the running
+        user cannot reach, and swallowing the error, leaves a code read with NO record --
+        measured in the reference deployment on 2026-12-19, where the audit lived under a
+        root-only directory while the tool ran as the executor's unprivileged user."""
+        import io
+        import contextlib
+        saved = otp.AUDIT
+        try:
+            otp.AUDIT = '/proc/definitely/not/writable/otp.log'
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                ok = otp.audit('github', 'sms', 6, 'yes')
+        finally:
+            otp.AUDIT = saved  # a test that poisons module state fails its neighbours
+        self.assertIs(ok, False, 'a failed audit write reported success')
+        self.assertIn('AUDIT WRITE FAILED', err.getvalue())
+
+    def test_audit_records_the_reading_uid(self):
+        """Which identity read the code is part of the trace."""
+        import os as _os
+        saved = otp.AUDIT
+        try:
+            d = tempfile.mkdtemp()
+            otp.AUDIT = _os.path.join(d, 'sub', 'otp_reads.log')
+            self.assertIs(otp.audit('stripe', 'sms:host', 6, 'yes'), True)
+            body = open(otp.AUDIT).read()
+        finally:
+            otp.AUDIT = saved  # never leave module state pointing elsewhere
+        self.assertIn('uid=%d' % _os.getuid(), body)
+
     def test_audit_records_length_never_the_code(self):
+        # Set AUDIT explicitly rather than relying on env at import time: the module
+        # resolves it once on import, before this test's config exists.
         path = os.path.join(CONFIG, 'otp.log')
         if os.path.exists(path):
             os.remove(path)
+        saved = otp.AUDIT
+        otp.AUDIT = path
+        self.addCleanup(setattr, otp, 'AUDIT', saved)
         self.assertTrue(otp.audit('github', 'sms:laptop', 6, 'yes'))
         with open(path) as fh:
             line = fh.read()

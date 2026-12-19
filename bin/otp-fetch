@@ -34,7 +34,7 @@ import time
 CONFIG_DIR = os.environ.get('VENICE_DESK_CONFIG_DIR', '/etc/venice-desk')
 MACHINES_PATH = os.path.join(CONFIG_DIR, 'machines.json')
 ENV_PATH = os.path.join(CONFIG_DIR, 'desk.env')
-DEFAULT_AUDIT = '/var/log/venice-desk/otp_reads.log'
+AUDIT = os.environ.get('OTP_AUDIT_LOG', '/var/log/venice-desk/otp_reads.log')
 
 # Only these shapes count as an OTP-bearing message.
 # NOTE: bare "code" is included deliberately. A very common real OTP shape is just
@@ -149,22 +149,30 @@ def extract(text, service_filter):
 
 
 def audit(service, source, code_len, found):
-    """Record every read. Writes the code's LENGTH, never the code.
+    """Append a trace of every read: time, service, source, code LENGTH, never the code.
 
-    A read that leaves no record is worse than no read at all, so a failure here is reported
-    rather than swallowed.
+    A failed audit write is REPORTED, never swallowed. An earlier version wrote to a
+    root-only path and buried every failure in `except Exception: pass`, so when the tool
+    ran as the executor's unprivileged user -- the normal case, since this is an executor
+    tool -- the read left no record whatsoever. A read that cannot be recorded must say
+    so: silence is indistinguishable from a read that never happened.
+
+    Put the audit somewhere BOTH identities can append to (a group-writable directory,
+    not world-readable), or you will ship exactly that defect.
     """
-    path = conf().get('OTP_AUDIT_LOG', DEFAULT_AUDIT)
-    line = '%s\tservice=%s\tsource=%s\tcode_len=%s\tfound=%s\n' % (
-        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), service, source, code_len, found)
+    line = "%s\tservice=%s\tsource=%s\tcode_len=%s\tfound=%s\tuid=%s\n" % (
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), service, source, code_len,
+        found, os.getuid())
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'a') as handle:
-            handle.write(line)
+        d = os.path.dirname(AUDIT)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        with open(AUDIT, "a") as fh:
+            fh.write(line)
         return True
-    except OSError as exc:
-        print('otp-fetch: AUDIT WRITE FAILED (%s) -- a read happened with no record'
-              % type(exc).__name__, file=sys.stderr)
+    except Exception as e:
+        print("otp-fetch: AUDIT WRITE FAILED (%s: %s); this read is unrecorded"
+              % (type(e).__name__, str(e)[:120]), file=sys.stderr)
         return False
 
 

@@ -48,9 +48,17 @@ you accept. Do not log the executor's browser into your bank.
   replayed as a fresh one, so an out-of-range value is refused.
 - **Opt-in per machine.** Only entries with `"reads_messages": true` are probed. The example
   registry has another person's laptop set to `false`, with the reason written in the file.
-- **Audited.** Every read appends timestamp, service, source and the code's **length** — never
-  the code. A failed audit write is reported, not swallowed: a read that leaves no record is
-  worse than no read.
+- **Audited.** Every read appends timestamp, service, source, the reading **uid**, and the
+  code's **length** — never the code. A failed audit write is reported, not swallowed.
+
+  > **Put the audit where both identities can write it.** Measured in the reference
+  > deployment on 2026-12-19: the audit path lived under a root-only directory while the
+  > tool ran as the executor's unprivileged user, so `open()` failed, an
+  > `except Exception: pass` swallowed it, and **every executor read left no record at
+  > all**. The only entries that existed were from runs as root. A group-writable
+  > directory (`0770`, not world-readable) fixes it; a loud failure makes the next
+  > occurrence visible instead of silent. A read that cannot be recorded must say so —
+  > silence is indistinguishable from a read that never happened.
 - **It never enters a code.** Reading and submitting are separate actions.
 
 > **Whose messages?** `reads_messages: true` means this tool reads that machine's message store.
